@@ -13,8 +13,19 @@ const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:5055/api";
 const WS_URL   = import.meta.env.VITE_WS_URL   || "http://localhost:5055";
 const CO2_PER_KWH = 0.82;
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const makeIK = () => `vidyut-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+const makeIK = () => {
+  if (globalThis.crypto?.randomUUID) {
+    return `vidyut-${globalThis.crypto.randomUUID()}`;
+  }
+  return `vidyut-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+};
 const APP_STORAGE_KEY = "vidyut.auth";
+const TRADE_STAGES = [
+  "Initializing Smart Contract...",
+  "Verifying Thore Ledger...",
+  "Executing Atomic Swap...",
+  "Finalizing Settlement...",
+];
 
 const DEMO = {
   prosumer: { email: "prosumer@sauryasetu.local", password: "123456" },
@@ -68,6 +79,7 @@ export default function App() {
   const [buyIntent,      setBuyIntent]      = useState(null);
   const [payToken,       setPayToken]       = useState("");
   const [buyStage,       setBuyStage]       = useState("");
+  const [buyStageStep,   setBuyStageStep]   = useState(0);
   const [busyId,         setBusyId]         = useState("");
   const [walletFlash,    setWalletFlash]    = useState(false);
   const [selectedTxn,    setSelectedTxn]    = useState(null);
@@ -79,6 +91,8 @@ export default function App() {
   const [maxPrice,       setMaxPrice]       = useState("");
   const [sortBy,         setSortBy]         = useState("newest");
   const [systemHealth,   setSystemHealth]   = useState({ status: "checking", mongo: "unknown", uptimeSec: 0 });
+  const [wsStatus,       setWsStatus]       = useState("disconnected");
+  const [auditStats,     setAuditStats]     = useState(null);
   const [lastSyncAt,     setLastSyncAt]     = useState(null);
 
   const socketRef = useRef(null);
@@ -224,10 +238,21 @@ export default function App() {
     }
   }, [token, requestJson, authH]);
 
+  const refreshAudit = useCallback(async () => {
+    if (!token) return;
+    try {
+      const data = await requestJson(`${API_BASE}/ledger/audit`, { headers: authH });
+      setAuditStats(data);
+    } catch (error) {
+      console.warn("Audit refresh failed", error.message);
+      setAuditStats(null);
+    }
+  }, [token, requestJson, authH]);
+
   const refreshAll = useCallback(async () => {
-    await Promise.all([refreshWallet(), refreshListings(), refreshLedger(), refreshCommunity()]);
+    await Promise.all([refreshWallet(), refreshListings(), refreshLedger(), refreshCommunity(), refreshAudit()]);
     setLastSyncAt(new Date());
-  }, [refreshWallet, refreshListings, refreshLedger, refreshCommunity]);
+  }, [refreshWallet, refreshListings, refreshLedger, refreshCommunity, refreshAudit]);
 
   useEffect(() => {
     if (!token) return;
@@ -243,7 +268,16 @@ export default function App() {
     if (!token) return;
     const sock = io(WS_URL, { auth: { token }, transports: ["websocket"] });
     socketRef.current = sock;
-    sock.on("connect", () => console.log("WS connected"));
+    sock.on("connect", () => {
+      setWsStatus("connected");
+      console.log("WS connected");
+    });
+    sock.on("connect_error", () => {
+      setWsStatus("degraded");
+    });
+    sock.on("disconnect", () => {
+      setWsStatus("disconnected");
+    });
     sock.on("trade:settled", (data) => {
       push("success", "⚡ Trade Settled!", `${data.energyKw} kW from House #${data.sellerHouseId} — ${data.co2SavedKg} kg CO₂ saved`);
       refreshAll();
@@ -255,6 +289,7 @@ export default function App() {
     return () => {
       sock.disconnect();
       socketRef.current = null;
+      setWsStatus("disconnected");
     };
   }, [token, push, refreshAll, refreshListings, refreshCommunity]);
 
@@ -315,6 +350,10 @@ export default function App() {
   const openPayment = (listing) => {
     const qty = Number(quantityMap[listing.id] || listing.availableKw);
     if (!qty || qty <= 0) { push("error", "Invalid Quantity", "Enter a valid kW amount"); return; }
+    if (qty > listing.availableKw) {
+      push("error", "Quantity Too High", "Requested energy exceeds listing availability.");
+      return;
+    }
     setBuyIntent({ listing, desiredKw: qty });
     setPayToken("");
     setPaymentOpen(true);
@@ -324,12 +363,12 @@ export default function App() {
     if (!buyIntent) return;
     try {
       setBusyId(buyIntent.listing.id);
-      setBuyStage("Initializing Smart Contract...");
-      await delay(1200);
-      setBuyStage("Verifying Thore Ledger...");
-      await delay(900);
-      setBuyStage("Executing Atomic Swap...");
-      await delay(900);
+
+      for (let index = 0; index < TRADE_STAGES.length; index += 1) {
+        setBuyStage(TRADE_STAGES[index]);
+        setBuyStageStep(index + 1);
+        await delay(index === 0 ? 900 : 650);
+      }
 
       const result = await requestJson(`${API_BASE}/trade`, {
         method: "POST",
@@ -346,12 +385,13 @@ export default function App() {
       setPaymentOpen(false);
       setBuyIntent(null);
       push("success", "Payment Confirmed! ✅",
-        `${result.deductedTet.toFixed(2)} $TET deducted · ${result.co2SavedKg.toFixed(3)} kg CO₂ saved`);
+        `${result.deductedTet.toFixed(2)} $TET deducted · ${result.co2SavedKg.toFixed(3)} kg CO₂ saved · ${result.settlementMode || "secure"}`);
       await refreshAll();
     } catch (e) {
       push("error", "Payment Failed", e.message);
     } finally {
       setBuyStage("");
+      setBuyStageStep(0);
       setBusyId("");
     }
   };
@@ -406,6 +446,16 @@ export default function App() {
     if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
     return `${Math.floor(diff / 3600)}h ago`;
   }, [lastSyncAt]);
+
+  const formatExpiry = useCallback((secondsToExpiry) => {
+    if (secondsToExpiry === null || secondsToExpiry === undefined) return "Legacy";
+    if (secondsToExpiry <= 0) return "Expired";
+    if (secondsToExpiry < 60) return `${secondsToExpiry}s left`;
+    if (secondsToExpiry < 3600) return `${Math.ceil(secondsToExpiry / 60)}m left`;
+    return `${Math.ceil(secondsToExpiry / 3600)}h left`;
+  }, []);
+
+  const paymentBusy = Boolean(buyStage);
 
   /* ───────── Render ───────── */
 
@@ -527,13 +577,33 @@ export default function App() {
           </div>
 
           {/* Nav tabs */}
-          <div style={{ display: "flex", gap: "0.4rem" }}>
-            {[["market", "⚡ Market"], ["community", "🌿 Community"], ["ledger", "📋 Ledger"]].map(([k, l]) => (
-              <button key={k} onClick={() => setActiveTab(k)} className="btn" style={{
-                fontSize: "0.78rem", padding: "0.4rem 0.8rem",
-                ...(activeTab === k ? { borderColor: "rgba(58,223,250,0.6)", color: "var(--primary)", background: "rgba(58,223,250,0.1)" } : {}),
-              }}>{l}</button>
-            ))}
+          <div className="tab-nav-wrap">
+            <div className="tab-nav-buttons">
+              {[["market", "⚡ Market"], ["community", "🌿 Community"], ["ledger", "📋 Ledger"]].map(([k, l]) => (
+                <button
+                  key={k}
+                  onClick={() => setActiveTab(k)}
+                  className="btn tab-nav-btn"
+                  style={{
+                    ...(activeTab === k
+                      ? {
+                          borderColor: "rgba(58,223,250,0.6)",
+                          color: "var(--primary)",
+                          background: "rgba(58,223,250,0.1)",
+                        }
+                      : {}),
+                  }}
+                >
+                  {l}
+                </button>
+              ))}
+            </div>
+            <div className="tab-nav-track">
+              <span
+                className="tab-nav-indicator"
+                style={{ transform: `translateX(${["market", "community", "ledger"].indexOf(activeTab) * 100}%)` }}
+              />
+            </div>
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: "0.8rem" }}>
@@ -553,7 +623,7 @@ export default function App() {
                 }}
               />
               <span style={{ fontSize: "0.66rem", color: "var(--on-surface-dim)", letterSpacing: "0.04em" }}>
-                API {systemHealth.status.toUpperCase()} · DB {String(systemHealth.mongo).toUpperCase()} · UPTIME {Math.floor(Number(systemHealth.uptimeSec || 0) / 60)}m
+                API {systemHealth.status.toUpperCase()} · DB {String(systemHealth.mongo).toUpperCase()} · WS {wsStatus.toUpperCase()} · UPTIME {Math.floor(Number(systemHealth.uptimeSec || 0) / 60)}m
               </span>
             </div>
             <div style={{ textAlign: "right", padding: "0.4rem 0.9rem", borderRadius: "12px", border: "1px solid rgba(58,223,250,0.2)", background: "rgba(58,223,250,0.06)" }}>
@@ -615,7 +685,7 @@ export default function App() {
 
       {/* ════════ MARKET TAB ════════ */}
       {activeTab === "market" && (
-        <div style={{ position: "relative", zIndex: 10, display: "flex", flexDirection: "column", gap: "1.2rem" }}>
+        <div className="tab-scene" style={{ position: "relative", zIndex: 10, display: "flex", flexDirection: "column", gap: "1.2rem" }}>
 
           {/* PROSUMER — Live Orbit */}
           {isProsumer && (
@@ -759,6 +829,9 @@ export default function App() {
                         </div>
                         <div style={{ display: "flex", gap: "0.6rem", marginBottom: "0.7rem", flexWrap: "wrap" }}>
                           <span className="badge badge-cyan">Available: {item.availableKw.toFixed(2)} kW</span>
+                          <span className={`badge ${item.secondsToExpiry !== null && item.secondsToExpiry < 120 ? "badge-red" : "badge-amber"}`}>
+                            ⏱ {formatExpiry(item.secondsToExpiry)}
+                          </span>
                           <span className="co2-badge"><Leaf style={{ width: "11px" }} />&nbsp;{item.co2IfBought} kg CO₂ if bought</span>
                         </div>
                         <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.8rem" }}>
@@ -774,7 +847,7 @@ export default function App() {
                         </div>
                         <button disabled={busy} onClick={() => openPayment(item)} className="btn btn-cyan" style={{ width: "100%", justifyContent: "center" }}>
                           {busy ? (
-                            <><LoaderCircle style={{ width: "1rem", animation: "spin 1s linear infinite" }} /> {buyStage}</>
+                            <><LoaderCircle style={{ width: "1rem", animation: "spin 1s linear infinite" }} /> Processing settlement...</>
                           ) : (
                             `💳 Pay ${total.toFixed(2)} $TET`
                           )}
@@ -791,7 +864,7 @@ export default function App() {
 
       {/* ════════ COMMUNITY TAB ════════ */}
       {activeTab === "community" && (
-        <div style={{ position: "relative", zIndex: 10, display: "flex", flexDirection: "column", gap: "1.2rem" }}>
+        <div className="tab-scene" style={{ position: "relative", zIndex: 10, display: "flex", flexDirection: "column", gap: "1.2rem" }}>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: "1.2rem" }}>
 
             {/* Environmental Impact */}
@@ -867,13 +940,49 @@ export default function App() {
                 <p style={{ color: "var(--on-surface-dim)" }}>Loading...</p>
               )}
             </div>
+
+            {/* Security Posture */}
+            <div className="panel">
+              <h2 className="font-space" style={{ fontSize: "1.3rem", color: "var(--primary)", margin: "0 0 1.2rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                <ShieldCheck /> Security Posture
+              </h2>
+              <div className="trust-grid">
+                <div className="trust-chip">
+                  <span className={`badge ${systemHealth.status === "online" ? "badge-green" : "badge-red"}`}>
+                    API {systemHealth.status.toUpperCase()}
+                  </span>
+                  <small>Health endpoint telemetry</small>
+                </div>
+                <div className="trust-chip">
+                  <span className={`badge ${wsStatus === "connected" ? "badge-green" : "badge-red"}`}>
+                    WS {wsStatus.toUpperCase()}
+                  </span>
+                  <small>Real-time settlement channel</small>
+                </div>
+                <div className="trust-chip">
+                  <span className={`badge ${!auditStats ? "badge-amber" : auditStats.chainStatus === "ok" ? "badge-green" : "badge-red"}`}>
+                    Chain {(auditStats?.chainStatus || "unknown").toUpperCase()}
+                  </span>
+                  <small>Hash-link continuity audit</small>
+                </div>
+                <div className="trust-chip">
+                  <span className={`badge ${!auditStats ? "badge-amber" : auditStats.signatureStatus === "ok" ? "badge-green" : "badge-red"}`}>
+                    Seal {(auditStats?.signatureStatus || "unknown").toUpperCase()}
+                  </span>
+                  <small>HMAC authenticity checks</small>
+                </div>
+              </div>
+              <p style={{ marginTop: "0.9rem", fontSize: "0.75rem", color: "var(--on-surface-dim)" }}>
+                Every settlement is idempotent and tamper-evident: immutable hash-chain + signed integrity seal + periodic runtime audit.
+              </p>
+            </div>
           </div>
         </div>
       )}
 
       {/* ════════ LEDGER TAB ════════ */}
       {activeTab === "ledger" && (
-        <div className="panel" style={{ position: "relative", zIndex: 10 }}>
+        <div className="panel tab-scene" style={{ position: "relative", zIndex: 10 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.6rem", marginBottom: "1rem" }}>
             <h2 className="font-space" style={{ fontSize: "1.3rem", color: "var(--secondary)", margin: 0, display: "flex", alignItems: "center", gap: "0.5rem" }}>
               🔗 Immutable Ledger
@@ -886,6 +995,23 @@ export default function App() {
           <p style={{ fontSize: "0.78rem", color: "var(--on-surface-dim)", marginBottom: "1rem" }}>
             Click any row to inspect. Download a <strong style={{ color: "var(--tertiary)" }}>Green Energy Certificate (REC)</strong> per trade.
           </p>
+          {auditStats && (
+            <div className="audit-strip" style={{ marginBottom: "1rem" }}>
+              <span className={`badge ${auditStats.chainStatus === "ok" ? "badge-green" : "badge-red"}`}>
+                Chain {String(auditStats.chainStatus).toUpperCase()}
+              </span>
+              <span className={`badge ${auditStats.signatureStatus === "ok" ? "badge-green" : "badge-red"}`}>
+                Signature {String(auditStats.signatureStatus).toUpperCase()}
+              </span>
+              <span className="badge badge-cyan">Txns {auditStats.totalTransactions}</span>
+              <span className={`badge ${auditStats.anomalies > 0 ? "badge-red" : "badge-green"}`}>
+                Anomalies {auditStats.anomalies}
+              </span>
+              {auditStats.legacyUnsigned > 0 && (
+                <span className="badge badge-amber">Legacy {auditStats.legacyUnsigned}</span>
+              )}
+            </div>
+          )}
           <div style={{ overflowX: "auto" }}>
             <table className="ledger-table">
               <thead>
@@ -913,8 +1039,8 @@ export default function App() {
                     <td className="glow-cyan" style={{ fontWeight: 700 }}>{row.amountTet} $TET</td>
                     <td><span className="co2-badge"><Leaf style={{ width: "11px" }} /> {row.co2SavedKg} kg</span></td>
                     <td>
-                      <span className={`badge ${row.integrity === "Verified" ? "badge-green" : "badge-red"}`}>
-                        {row.integrity === "Verified" ? "✅ Verified" : "⚠️ Tampered"}
+                      <span className={`badge ${row.integrity === "Verified" ? "badge-green" : row.integrity === "Legacy" ? "badge-amber" : "badge-red"}`}>
+                        {row.integrity === "Verified" ? "✅ Verified" : row.integrity === "Legacy" ? "🕰 Legacy" : "⚠️ Tampered"}
                       </span>
                     </td>
                     <td><span className="badge badge-cyan">{row.status}</span></td>
@@ -969,6 +1095,24 @@ export default function App() {
               <p style={{ margin: 0 }}>Total: <strong className="glow-cyan">{(buyIntent.desiredKw * buyIntent.listing.pricePerKw).toFixed(2)} $TET</strong></p>
               <p style={{ margin: 0 }}>CO₂ offset: <strong className="glow-green">{(buyIntent.desiredKw * CO2_PER_KWH).toFixed(3)} kg</strong></p>
             </div>
+            <div className="settlement-steps" style={{ marginBottom: "1rem" }}>
+              {TRADE_STAGES.map((stage, index) => {
+                const step = index + 1;
+                const isDone = buyStageStep > step;
+                const isActive = buyStageStep === step;
+                return (
+                  <div key={stage} className={`settlement-step ${isDone ? "done" : ""} ${isActive ? "active" : ""}`}>
+                    <span className="dot">{isDone ? "✓" : step}</span>
+                    <span className="label">{stage.replace("...", "")}</span>
+                  </div>
+                );
+              })}
+            </div>
+            {paymentBusy && (
+              <p style={{ margin: "0 0 0.8rem", fontSize: "0.78rem", color: "var(--primary)" }}>
+                {buyStage}
+              </p>
+            )}
             <label style={{ fontSize: "0.82rem", color: "var(--on-surface-dim)", display: "block", marginBottom: "0.5rem" }}>
               Enter your 6-digit bank token
             </label>
@@ -978,11 +1122,12 @@ export default function App() {
               onChange={(e) => setPayToken(e.target.value.replace(/\D/g, "").slice(0, 6))}
               placeholder="● ● ● ● ● ●"
               style={{ letterSpacing: "0.3em", textAlign: "center", fontSize: "1.1rem" }}
+              disabled={paymentBusy}
             />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.6rem", marginTop: "1.2rem" }}>
-              <button onClick={() => setPaymentOpen(false)} className="btn">Cancel</button>
-              <button onClick={confirmPaymentAndBuy} className="btn btn-cyan" disabled={payToken.length !== 6}>
-                <ShieldCheck style={{ width: "1rem" }} /> Confirm Payment
+              <button onClick={() => setPaymentOpen(false)} className="btn" disabled={paymentBusy}>Cancel</button>
+              <button onClick={confirmPaymentAndBuy} className="btn btn-cyan" disabled={payToken.length !== 6 || paymentBusy}>
+                {paymentBusy ? <><LoaderCircle style={{ width: "1rem", animation: "spin 1s linear infinite" }} /> Settling...</> : <><ShieldCheck style={{ width: "1rem" }} /> Confirm Payment</>}
               </button>
             </div>
           </div>
@@ -1004,7 +1149,12 @@ export default function App() {
               <Detail label="Energy" value={`${selectedTxn.energyKw} kW`} color="glow-amber" />
               <Detail label="Amount" value={`${selectedTxn.amountTet} $TET`} color="glow-cyan" />
               <Detail label="CO₂ Saved" value={`${selectedTxn.co2SavedKg} kg`} color="glow-green" />
-              <Detail label="Integrity" value={selectedTxn.integrity} color={selectedTxn.integrity === "Verified" ? "glow-green" : "glow-red"} />
+              <Detail label="Integrity" value={selectedTxn.integrity} color={selectedTxn.integrity === "Verified" ? "glow-green" : selectedTxn.integrity === "Legacy" ? "glow-amber" : "glow-red"} />
+              <Detail
+                label="Signature"
+                value={selectedTxn.signatureMode === "Legacy" ? "Legacy (unsigned)" : selectedTxn.sealValid ? "Verified" : "Invalid"}
+                color={selectedTxn.signatureMode === "Legacy" ? "glow-amber" : selectedTxn.sealValid ? "glow-green" : "glow-red"}
+              />
               <Detail label="Chain Hash" value={`${selectedTxn.chainHash?.slice(0, 26)}...`} mono />
               <Detail label="Status" value={selectedTxn.status} />
             </div>
@@ -1047,6 +1197,11 @@ export default function App() {
               <div style={{ fontSize: "0.72rem", color: "var(--on-surface-dim)", borderTop: "1px solid rgba(155,255,206,0.15)", paddingTop: "0.8rem", marginBottom: "1rem" }}>
                 <p style={{ margin: "0 0 4px" }}>🌍 {certData.note}</p>
                 <p style={{ margin: 0 }}>Issuer: <strong style={{ color: "var(--tertiary)" }}>{certData.issuer}</strong> · Hash: <code style={{ fontSize: "0.68rem" }}>{certData.hash?.slice(0, 20)}...</code></p>
+                {certData.integritySeal ? (
+                  <p style={{ margin: "4px 0 0" }}>Seal: <code style={{ fontSize: "0.68rem" }}>{certData.integritySeal.slice(0, 20)}...</code></p>
+                ) : (
+                  <p style={{ margin: "4px 0 0" }}>Seal: Legacy unsigned settlement</p>
+                )}
               </div>
               <button onClick={downloadCertAsJSON} className="btn btn-green" style={{ width: "100%", justifyContent: "center" }}>
                 <Download style={{ width: "1rem" }} /> Download REC (.json)

@@ -13,6 +13,7 @@ const transactionSchema = new mongoose.Schema(
     idempotencyKey: { type: String, required: true, unique: true },
     prevHash: { type: String, required: true },
     currentHash: { type: String, required: true },
+    integritySeal: { type: String, required: true },
     status: { type: String, enum: ["settled"], default: "settled" },
   },
   { timestamps: true }

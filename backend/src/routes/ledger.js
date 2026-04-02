@@ -1,7 +1,7 @@
 import express from "express";
 import { authRequired } from "../middleware/auth.js";
 import { Transaction } from "../models/Transaction.js";
-import { buildLedgerHash, GENESIS_HASH } from "../utils/ledgerHash.js";
+import { buildLedgerHash, GENESIS_HASH, verifyIntegritySeal } from "../utils/ledgerHash.js";
 
 const router = express.Router();
 const CO2_PER_KWH = 0.82;
@@ -36,6 +36,17 @@ router.get("/recent", authRequired, async (_req, res) => {
         createdAt: new Date(txn.createdAt).toISOString(),
       });
 
+      const hasSeal = Boolean(txn.integritySeal);
+      const hashValid = hasSeal ? expectedHash === txn.currentHash : true;
+      const sealValid = hasSeal
+        ? verifyIntegritySeal({
+            integritySeal: txn.integritySeal,
+            currentHash: txn.currentHash,
+            paymentId: txn.paymentId,
+            createdAt: txn.createdAt,
+          })
+        : true;
+
       return {
         id: txn._id,
         hash: `0x${txn._id.toString().slice(0, 4)}...${txn._id.toString().slice(-4)}`,
@@ -47,7 +58,10 @@ router.get("/recent", authRequired, async (_req, res) => {
         co2SavedKg: Number((txn.co2SavedKg || txn.energyKw * CO2_PER_KWH).toFixed(3)),
         chainHash: txn.currentHash,
         prevHash: txn.prevHash,
-        integrity: expectedHash === txn.currentHash ? "Verified" : "Tampered",
+        integrity: hashValid && sealValid ? (hasSeal ? "Verified" : "Legacy") : "Tampered",
+        signatureMode: hasSeal ? "Signed" : "Legacy",
+        hashValid,
+        sealValid,
         status: "Settled",
         buyerHouseId: txn.buyer.houseId,
         sellerHouseId: txn.seller.houseId,
@@ -58,6 +72,72 @@ router.get("/recent", authRequired, async (_req, res) => {
     return res.json({ rows });
   } catch (error) {
     return res.status(500).json({ message: "Failed to load ledger" });
+  }
+});
+
+router.get("/audit", authRequired, async (_req, res) => {
+  try {
+    const txns = await Transaction.find().sort({ createdAt: 1 }).lean();
+
+    let expectedPrevHash = GENESIS_HASH;
+    let chainBreaks = 0;
+    let sealFailures = 0;
+    let legacyUnsigned = 0;
+
+    for (const txn of txns) {
+      const hasSeal = Boolean(txn.integritySeal);
+
+      if (!hasSeal) {
+        legacyUnsigned += 1;
+        expectedPrevHash = txn.currentHash;
+        continue;
+      }
+
+      const hashValid =
+        txn.prevHash === expectedPrevHash &&
+        buildLedgerHash({
+          buyerId: txn.buyer.toString(),
+          sellerId: txn.seller.toString(),
+          listingId: txn.listing.toString(),
+          energyKw: txn.energyKw,
+          pricePerKw: txn.pricePerKw,
+          amountTet: txn.amountTet,
+          paymentId: txn.paymentId,
+          idempotencyKey: txn.idempotencyKey,
+          prevHash: txn.prevHash || GENESIS_HASH,
+          createdAt: new Date(txn.createdAt).toISOString(),
+        }) === txn.currentHash;
+
+      if (!hashValid) {
+        chainBreaks += 1;
+      }
+
+      const sealValid = verifyIntegritySeal({
+        integritySeal: txn.integritySeal,
+        currentHash: txn.currentHash,
+        paymentId: txn.paymentId,
+        createdAt: txn.createdAt,
+      });
+
+      if (!sealValid) {
+        sealFailures += 1;
+      }
+
+      expectedPrevHash = txn.currentHash;
+    }
+
+    return res.json({
+      totalTransactions: txns.length,
+      chainStatus: chainBreaks === 0 ? "ok" : "broken",
+      signatureStatus: sealFailures === 0 ? "ok" : "broken",
+      anomalies: chainBreaks + sealFailures,
+      chainBreaks,
+      sealFailures,
+      legacyUnsigned,
+      lastAuditedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    return res.status(500).json({ message: "Failed to audit ledger" });
   }
 });
 
@@ -72,6 +152,29 @@ router.get("/certificate/:id", authRequired, async (req, res) => {
     if (!txn) return res.status(404).json({ message: "Transaction not found" });
 
     const co2Kg = Number((txn.co2SavedKg || txn.energyKw * CO2_PER_KWH).toFixed(3));
+    const hasSeal = Boolean(txn.integritySeal);
+    const hashValid = hasSeal
+      ? buildLedgerHash({
+          buyerId: txn.buyer._id.toString(),
+          sellerId: txn.seller._id.toString(),
+          listingId: txn.listing.toString(),
+          energyKw: txn.energyKw,
+          pricePerKw: txn.pricePerKw,
+          amountTet: txn.amountTet,
+          paymentId: txn.paymentId,
+          idempotencyKey: txn.idempotencyKey,
+          prevHash: txn.prevHash || GENESIS_HASH,
+          createdAt: new Date(txn.createdAt).toISOString(),
+        }) === txn.currentHash
+      : true;
+    const sealValid = hasSeal
+      ? verifyIntegritySeal({
+          integritySeal: txn.integritySeal,
+          currentHash: txn.currentHash,
+          paymentId: txn.paymentId,
+          createdAt: txn.createdAt,
+        })
+      : true;
 
     return res.json({
       certificate: {
@@ -86,7 +189,9 @@ router.get("/certificate/:id", authRequired, async (req, res) => {
         co2SavedKg: co2Kg,
         treesEquivalent: Number((co2Kg / 21).toFixed(3)),
         hash: txn.currentHash,
-        integrity: "Verified",
+        integritySeal: txn.integritySeal,
+        integrity: hashValid && sealValid ? (hasSeal ? "Verified" : "Legacy") : "Tampered",
+        signatureMode: hasSeal ? "Signed" : "Legacy",
         issuer: "Vidyut Setu — Decentralized Energy Mesh",
         note: "This certificate confirms that clean solar energy was directly traded P2P, offset from the fossil-fuel grid.",
       },

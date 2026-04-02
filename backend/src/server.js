@@ -4,6 +4,7 @@ import cors from "cors";
 import morgan from "morgan";
 import mongoose from "mongoose";
 import http from "http";
+import { randomUUID } from "crypto";
 import compression from "compression";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
@@ -24,6 +25,15 @@ if (process.env.JWT_SECRET === "replace_with_super_secret_key") {
   console.warn("JWT_SECRET is using the template value. Change it before production use.");
 }
 
+if (!process.env.LEDGER_SIGNING_SECRET) {
+  console.warn("LEDGER_SIGNING_SECRET is not set. Falling back to JWT secret for ledger signatures.");
+}
+
+const allowedOrigins = String(process.env.CLIENT_ORIGIN || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 const app = express();
 const httpServer = http.createServer(app);
 
@@ -39,17 +49,45 @@ const io = new SocketIOServer(httpServer, {
 });
 
 app.set("io", io);
+app.set("trust proxy", 1);
+
+morgan.token("rid", (req) => req.requestId || "-");
 
 app.disable("x-powered-by");
 app.use(
   helmet({
     crossOriginResourcePolicy: false,
+    contentSecurityPolicy: false,
   })
 );
-app.use(cors({ origin: process.env.CLIENT_ORIGIN }));
+app.use((req, res, next) => {
+  const incomingRequestId = String(req.headers["x-request-id"] || "").trim();
+  req.requestId = incomingRequestId || randomUUID();
+  res.setHeader("x-request-id", req.requestId);
+  next();
+});
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error("CORS origin denied"));
+    },
+    credentials: true,
+    methods: ["GET", "POST", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-idempotency-key", "x-request-id"],
+  })
+);
 app.use(compression());
 app.use(express.json());
-app.use(morgan("dev"));
+app.use((req, res, next) => {
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
+    res.setHeader("Cache-Control", "no-store");
+  }
+  next();
+});
+app.use(morgan(":method :url :status :res[content-length] - :response-time ms rid=:rid"));
 app.use("/api", apiLimiter);
 
 app.get("/api/health", (_req, res) => {
